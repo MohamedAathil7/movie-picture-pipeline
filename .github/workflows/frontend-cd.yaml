@@ -1,0 +1,234 @@
+name: Frontend Continuous Deployment
+
+on:
+  # Runs when frontend code is pushed (or a PR is merged) to main
+  push:
+    branches:
+      - main
+    paths:
+      - 'starter/frontend/**'
+  # Lets you run it manually from the Actions tab
+  workflow_dispatch:
+
+# Never run two deployments of the frontend at the same time
+concurrency:
+  group: frontend-cd
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  # Every image is tagged with the commit SHA from the GitHub context
+  IMAGE_TAG: ${{ github.sha }}
+  EKS_CLUSTER_NAME: cluster
+  ECR_REPOSITORY: frontend
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup NodeJS
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: starter/frontend/.nvmrc
+
+      - name: Restore npm cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('starter/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run lint
+        run: npm run lint
+
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup NodeJS
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: starter/frontend/.nvmrc
+
+      - name: Restore npm cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('starter/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm run test
+        env:
+          CI: true
+
+  build:
+    name: Build and push image
+    # Runs only after lint and test both succeed
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configure kubectl for the EKS cluster
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Set REACT_APP_MOVIE_API_URL from the deployed backend
+        # The browser calls the backend directly, so the frontend must be built
+        # with the backend's public load balancer URL (deploy the backend first).
+        run: |
+          if ! kubectl get svc backend > /dev/null 2>&1; then
+            echo "::error::The backend service is not deployed. Run 'Backend Continuous Deployment' first."
+            exit 1
+          fi
+          for _ in $(seq 1 30); do
+            host=$(kubectl get svc backend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            [ -n "$host" ] && break
+            sleep 10
+          done
+          if [ -z "$host" ]; then
+            echo "::error::No external hostname found for the backend service. Run 'Backend Continuous Deployment' first."
+            exit 1
+          fi
+          echo "REACT_APP_MOVIE_API_URL=http://$host" >> "$GITHUB_ENV"
+          echo "Backend URL: http://$host"
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image tagged with the git SHA
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker build \
+            --build-arg=REACT_APP_MOVIE_API_URL="$REACT_APP_MOVIE_API_URL" \
+            --tag="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+            .
+
+      - name: Push image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+  deploy:
+    name: Deploy to EKS
+    needs: [build]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/frontend/k8s
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configure kubectl for the EKS cluster
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Set the image tag and apply the manifests
+        run: |
+          set -o pipefail
+          ECR_URL=$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" \
+            --query 'repositories[0].repositoryUri' --output text)
+          # This edits kustomization.yaml only inside the runner; nothing is committed
+          kustomize edit set image frontend="$ECR_URL:$IMAGE_TAG"
+          kustomize build | kubectl apply -f -
+
+      - name: Wait for the rollout to finish
+        run: kubectl rollout status deployment/frontend --timeout=300s
+
+      - name: Show deployed frontend URL
+        run: |
+          kubectl get pods,svc -l app=frontend
+          for _ in $(seq 1 30); do
+            host=$(kubectl get svc frontend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            [ -n "$host" ] && break
+            sleep 10
+          done
+          if [ -z "$host" ]; then
+            echo "::warning::The frontend load balancer has no hostname yet. Check later with: kubectl get svc frontend"
+            exit 0
+          fi
+          backend=$(kubectl get svc backend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          {
+            echo "### Frontend deployed"
+            echo "Image tag: \`$IMAGE_TAG\`"
+            echo ""
+            echo "Frontend: http://$host"
+            echo ""
+            echo "Built with REACT_APP_MOVIE_API_URL=http://$backend"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for _ in $(seq 1 18); do
+            if curl -sf "http://$host" > /dev/null; then
+              echo "Frontend is live at http://$host"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::warning::http://$host did not answer yet. A new load balancer can take a few more minutes."
+
+  report:
+    name: Report
+    if: failure()
+    needs: [lint, test, build, deploy]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report the failure
+        env:
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          BUILD: ${{ needs.build.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+        run: |
+          {
+            echo "### ❌ Frontend deployment failed"
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| Lint | $LINT |"
+            echo "| Test | $TEST |"
+            echo "| Build | $BUILD |"
+            echo "| Deploy | $DEPLOY |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Frontend deployment failed (lint=$LINT test=$TEST build=$BUILD deploy=$DEPLOY)"

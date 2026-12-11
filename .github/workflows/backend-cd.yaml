@@ -1,0 +1,213 @@
+name: Backend Continuous Deployment
+
+on:
+  # Runs when backend code is pushed (or a PR is merged) to main
+  push:
+    branches:
+      - main
+    paths:
+      - 'starter/backend/**'
+  # Lets you run it manually from the Actions tab
+  workflow_dispatch:
+
+# Never run two deployments of the backend at the same time
+concurrency:
+  group: backend-cd
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: '3.10'
+  AWS_REGION: us-east-1
+  # Every image is tagged with the commit SHA from the GitHub context
+  IMAGE_TAG: ${{ github.sha }}
+  EKS_CLUSTER_NAME: cluster
+  ECR_REPOSITORY: backend
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/backend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install pipenv
+        run: pip install pipenv
+
+      - name: Restore pipenv cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/virtualenvs
+          key: pipenv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('starter/backend/Pipfile.lock') }}
+
+      - name: Install dependencies
+        run: pipenv install --dev
+        env:
+          CFLAGS: -std=gnu17
+
+      - name: Run lint
+        run: pipenv run lint
+
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/backend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install pipenv
+        run: pip install pipenv
+
+      - name: Restore pipenv cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/virtualenvs
+          key: pipenv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('starter/backend/Pipfile.lock') }}
+
+      - name: Install dependencies
+        run: pipenv install --dev
+        env:
+          CFLAGS: -std=gnu17
+
+      - name: Run tests
+        run: pipenv run test
+
+  build:
+    name: Build and push image
+    # Runs only after lint and test both succeed
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/backend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image tagged with the git SHA
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: docker build --tag "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" .
+
+      - name: Push image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+  deploy:
+    name: Deploy to EKS
+    needs: [build]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/backend/k8s
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configure kubectl for the EKS cluster
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Set the image tag and apply the manifests
+        run: |
+          set -o pipefail
+          ECR_URL=$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" \
+            --query 'repositories[0].repositoryUri' --output text)
+          # This edits kustomization.yaml only inside the runner; nothing is committed
+          kustomize edit set image backend="$ECR_URL:$IMAGE_TAG"
+          kustomize build | kubectl apply -f -
+
+      - name: Wait for the rollout to finish
+        run: kubectl rollout status deployment/backend --timeout=300s
+
+      - name: Show deployed backend URL
+        run: |
+          kubectl get pods,svc -l app=backend
+          for _ in $(seq 1 30); do
+            host=$(kubectl get svc backend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            [ -n "$host" ] && break
+            sleep 10
+          done
+          if [ -z "$host" ]; then
+            echo "::warning::The backend load balancer has no hostname yet. Check later with: kubectl get svc backend"
+            exit 0
+          fi
+          url="http://$host/movies"
+          {
+            echo "### Backend deployed"
+            echo "Image tag: \`$IMAGE_TAG\`"
+            echo ""
+            echo "Movies endpoint: $url"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A new load balancer can take a few minutes before its DNS name resolves
+          for _ in $(seq 1 18); do
+            if response=$(curl -sf "$url"); then
+              echo "Backend is live: $response"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::warning::$url did not answer yet. A new load balancer can take a few more minutes."
+
+  report:
+    name: Report
+    if: failure()
+    needs: [lint, test, build, deploy]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report the failure
+        env:
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          BUILD: ${{ needs.build.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+        run: |
+          {
+            echo "### ❌ Backend deployment failed"
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| Lint | $LINT |"
+            echo "| Test | $TEST |"
+            echo "| Build | $BUILD |"
+            echo "| Deploy | $DEPLOY |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Backend deployment failed (lint=$LINT test=$TEST build=$BUILD deploy=$DEPLOY)"
