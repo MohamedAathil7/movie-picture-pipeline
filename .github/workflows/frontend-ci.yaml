@@ -1,0 +1,169 @@
+name: Frontend Continuous Integration
+
+on:
+  # Runs on pull requests against main, only when frontend code changes
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'starter/frontend/**'
+  # Lets you run it manually from the Actions tab
+  workflow_dispatch:
+
+# Cancel an older run of this workflow on the same branch when a new commit arrives
+concurrency:
+  group: frontend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Backend URL baked into the image at build time (local default from the dev notes)
+  REACT_APP_MOVIE_API_URL: http://localhost:5000
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup NodeJS
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: starter/frontend/.nvmrc
+
+      - name: Restore npm cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('starter/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run lint
+        run: npm run lint
+
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup NodeJS
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: starter/frontend/.nvmrc
+
+      - name: Restore npm cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('starter/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm run test
+        env:
+          CI: true
+
+  build:
+    name: Build
+    # Runs only after lint and test both succeed
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup NodeJS
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: starter/frontend/.nvmrc
+
+      - name: Restore npm cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('starter/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm run test
+        env:
+          CI: true
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --build-arg=REACT_APP_MOVIE_API_URL="$REACT_APP_MOVIE_API_URL" \
+            --tag="mp-frontend:$GITHUB_SHA" \
+            .
+
+      - name: Smoke test the container
+        run: |
+          docker run --name mp-frontend -p 3000:3000 -d "mp-frontend:$GITHUB_SHA"
+          for _ in $(seq 1 20); do
+            if curl -sf http://localhost:3000 > /dev/null; then
+              echo "Frontend container is serving on port 3000"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::Frontend container did not respond on port 3000"
+          docker logs mp-frontend
+          exit 1
+
+  report:
+    name: Report
+    if: always()
+    needs: [lint, test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Summarise results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          BUILD: ${{ needs.build.result }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          icon() { case "$1" in success) echo "✅";; skipped) echo "⏭️";; cancelled) echo "⚪";; *) echo "❌";; esac; }
+          body="### Frontend CI for \`${GITHUB_SHA::7}\`
+          | Job | Result |
+          |---|---|
+          | Lint | $(icon "$LINT") $LINT |
+          | Test | $(icon "$TEST") $TEST |
+          | Build | $(icon "$BUILD") $BUILD |
+
+          [View the run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$body" \
+              || echo "::warning::Could not comment on the pull request"
+          fi

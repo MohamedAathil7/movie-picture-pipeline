@@ -1,0 +1,150 @@
+name: Backend Continuous Integration
+
+on:
+  # Runs on pull requests against main, only when backend code changes
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'starter/backend/**'
+  # Lets you run it manually from the Actions tab
+  workflow_dispatch:
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: '3.10'
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/backend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install pipenv
+        run: pip install pipenv
+
+      - name: Restore pipenv cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/virtualenvs
+          key: pipenv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('starter/backend/Pipfile.lock') }}
+
+      - name: Install dependencies
+        # flake8 is a dev dependency, so --dev is needed.
+        # CFLAGS mirrors the Dockerfile so uWSGI still compiles on newer GCC versions.
+        run: pipenv install --dev
+        env:
+          CFLAGS: -std=gnu17
+
+      - name: Run lint
+        run: pipenv run lint
+
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/backend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install pipenv
+        run: pip install pipenv
+
+      - name: Restore pipenv cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/virtualenvs
+          key: pipenv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('starter/backend/Pipfile.lock') }}
+
+      - name: Install dependencies
+        run: pipenv install --dev
+        env:
+          CFLAGS: -std=gnu17
+
+      - name: Run tests
+        run: pipenv run test
+
+  build:
+    name: Build
+    # Runs only after lint and test both succeed
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: starter/backend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Build Docker image
+        run: docker build --tag "mp-backend:$GITHUB_SHA" .
+
+      - name: Smoke test the container
+        run: |
+          docker run -p 5000:5000 --name mp-backend -d "mp-backend:$GITHUB_SHA"
+          for _ in $(seq 1 20); do
+            if response=$(curl -sf http://localhost:5000/movies); then
+              echo "Backend responded: $response"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::Backend container did not return /movies"
+          docker logs mp-backend
+          exit 1
+
+  report:
+    name: Report
+    if: always()
+    needs: [lint, test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Summarise results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          BUILD: ${{ needs.build.result }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          icon() { case "$1" in success) echo "✅";; skipped) echo "⏭️";; cancelled) echo "⚪";; *) echo "❌";; esac; }
+          body="### Backend CI for \`${GITHUB_SHA::7}\`
+          | Job | Result |
+          |---|---|
+          | Lint | $(icon "$LINT") $LINT |
+          | Test | $(icon "$TEST") $TEST |
+          | Build | $(icon "$BUILD") $BUILD |
+
+          [View the run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$body" \
+              || echo "::warning::Could not comment on the pull request"
+          fi
